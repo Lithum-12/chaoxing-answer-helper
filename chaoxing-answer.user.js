@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通自动答题助手 Next
 // @namespace    https://github.com/Lithum-12/chaoxing-answer-helper
-// @version      6.0.0
+// @version      6.1.0
 // @description  抓取学习通作业 / 考试 / 章节测验题目，调用多家 AI 大模型自动作答。支持按题型选模型、逐题 / 会话 / 整卷批量模式、font-cxsecret 字体反爬解码、答题记录导入导出与 Token 用量统计，配可拖动悬浮工具球与实时日志。
 // @homepageURL  https://github.com/Lithum-12/chaoxing-answer-helper
 // @supportURL   https://github.com/Lithum-12/chaoxing-answer-helper/issues
@@ -40,17 +40,66 @@
 
 
     /* 脚本版本号：每次改动在此递增，并在 @version 头同步 */
-    var VERSION = "6.0.0";
+    var VERSION = "6.1.0";
 
     var DELAY_MS = parseInt(GM_getValue("cx_delay", 1500), 10);
     var MAX_TOKENS = parseInt(GM_getValue("cx_maxtokens", 2048), 10);
     var TEMP = parseFloat(GM_getValue("cx_temp", 0.3));
+    /* 随机延迟上限(ms)：每题在固定间隔外再随机延长 1~该值，默认 500；设 0 关闭 */
+    var RANDOM_DELAY = parseInt(GM_getValue("cx_random_delay", 500), 10);
+    if (isNaN(RANDOM_DELAY) || RANDOM_DELAY < 0) RANDOM_DELAY = 0;
+    function answerDelay() {
+        var extra = RANDOM_DELAY > 0 ? (1 + Math.floor(Math.random() * RANDOM_DELAY)) : 0;
+        return DELAY_MS + extra;
+    }
+    /* 热键：开启后按绑定键执行“开始答题”（运行中则停止），默认 Ctrl+F10 */
+    var HOTKEY_ENABLED = GM_getValue("cx_hotkey_enabled", false) === true;
+    var HOTKEY = GM_getValue("cx_hotkey", "Ctrl+F10");
+    function parseCombo(str) {
+        var parts = String(str || "").split("+").map(function(s) { return s.trim(); }).filter(Boolean);
+        var c = { ctrl: false, shift: false, alt: false, meta: false, key: "" };
+        parts.forEach(function(p) {
+            var lp = p.toLowerCase();
+            if (lp === "ctrl" || lp === "control") c.ctrl = true;
+            else if (lp === "shift") c.shift = true;
+            else if (lp === "alt" || lp === "option") c.alt = true;
+            else if (lp === "meta" || lp === "win" || lp === "cmd" || lp === "command") c.meta = true;
+            else c.key = lp;
+        });
+        return c;
+    }
+    function eventToCombo(e) {
+        var k = e.key;
+        if (k === "Control" || k === "Shift" || k === "Alt" || k === "Meta") return "";
+        var keyName = /^Key[A-Z]$/.test(k) ? k.slice(3) : (/^Digit\d$/.test(k) ? k.slice(5) : k);
+        var s = "";
+        if (e.ctrlKey) s += "Ctrl+";
+        if (e.altKey) s += "Alt+";
+        if (e.shiftKey) s += "Shift+";
+        if (e.metaKey) s += "Win+";
+        return s + keyName;
+    }
+    function comboMatches(e) {
+        var c = parseCombo(HOTKEY);
+        if (!c.key) return false;
+        var k = e.key;
+        var keyName = (/^Key[A-Z]$/.test(k) ? k.slice(3) : (/^Digit\d$/.test(k) ? k.slice(5) : k)).toLowerCase();
+        return !!k && !!c && keyName === c.key && !!e.ctrlKey === c.ctrl && !!e.altKey === c.alt && !!e.shiftKey === c.shift && !!e.metaKey === c.meta;
+    }
     /* 答题模式：independent(逐题独立) | session(累积会话) | batch(整卷批量) */
     var SESSION_MODE = GM_getValue("cx_session_mode", "independent");
     var SESSION_MODEL = GM_getValue("cx_session_model", "deepseek-chat");
     /* 整卷批量：即使一次拿到全部答案，也按答题间隔逐题填写（默认开，模拟人工、避免瞬间填完） */
     var BATCH_STAGGER = GM_getValue("cx_batch_stagger", true) !== false;
+    /* 多选增强：逐个勾选正确选项之间加 40ms 延迟，避免瞬间全选中；默认开启 */
+    var MULTI_STAGGER = GM_getValue("cx_multi_stagger", true) !== false;
+    var MULTI_CLICK_DELAY = 150;
     var SESSION = { messages: null };
+    var SKIPPED = [];  /* 每轮：AI 判定信息不足(null)而跳过的题 */
+    function isNullAnswer(a) {
+        if (a == null) return false;
+        return /^\s*null[\s。.，,、]*$/i.test(String(a).trim());
+    }
     var isRunning = false;
     var answeredCount = 0;
     var totalQuestions = 0;
@@ -160,6 +209,16 @@
             }
         }
         if (!assign) assign = title.replace(/[《》]/g, "").trim();
+
+        /* 过滤 DOM 选择器误命中的垃圾值（如元素文本恰为 false/true/null） */
+        function _cleanName(s) {
+            s = (s == null ? "" : String(s)).replace(/\s+/g, " ").trim();
+            if (/^(false|true|null|undefined|nan|0|无|未知)$/i.test(s)) return "";
+            if (s.length > 40) return "";
+            return s;
+        }
+        course = _cleanName(course);
+        assign = _cleanName(assign);
 
         _currentCourse = course;
         _currentAssignment = assign || "未命名作业";
@@ -571,23 +630,23 @@
             st.textContent = [
                 "#cx-stats-modal{position:fixed;inset:0;z-index:2147483000;background:rgba(0,0,0,.55);-webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center}",
                 "#cx-stats-modal *{box-sizing:border-box}",
-                "#cx-stats-modal .w{position:relative;width:min(1100px,96vw);height:min(760px,92vh);background:var(--cx-panel);color:var(--cx-ink);border:1px solid var(--cx-line);border-radius:var(--cx-r);display:flex;flex-direction:column;overflow:hidden;color-scheme:dark;font-family:var(--cx-sans);box-shadow:0 24px 70px rgba(0,0,0,.5);animation:cx-modal-in .28s cubic-bezier(.2,.7,.3,1)}",
+                "#cx-stats-modal .w{position:relative;width:min(1100px,96vw);height:min(760px,92vh);background:var(--cx-panel);color:var(--cx-ink);border:1px solid var(--cx-line);border-radius:var(--cx-r);display:flex;flex-direction:column;overflow:hidden;color-scheme:dark;font-family:var(--cx-sans);line-height:1.5;box-shadow:0 24px 70px rgba(0,0,0,.5);animation:cx-modal-in .28s cubic-bezier(.2,.7,.3,1)}",
                 "@keyframes cx-modal-in{from{opacity:0;transform:translateY(16px) scale(.98)}}",
                 "#cx-stats-modal select option{background:var(--cx-panel-deep);color:var(--cx-ink)}",
                 "#cx-stats-modal .h{height:56px;padding:0 18px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--cx-line-soft);background:var(--cx-panel-2)}",
-                "#cx-stats-modal .h .t{font-family:var(--cx-serif);font-size:18px;font-weight:700;color:var(--cx-ink);letter-spacing:.02em}",
+                "#cx-stats-modal .h .t{font-family:var(--cx-serif);font-size:16px;font-weight:700;color:var(--cx-ink);letter-spacing:.02em}",
                 "#cx-stats-modal .x{width:30px;height:30px;border:1px solid var(--cx-line);background:var(--cx-panel-deep);color:var(--cx-mut);font-size:16px;line-height:1;border-radius:var(--cx-r-xs);cursor:pointer;transition:.18s}",
                 "#cx-stats-modal .x:hover{color:var(--cx-brand-t);border-color:var(--cx-brand)}",
-                "#cx-stats-modal .b{flex:1;display:flex;min-height:0}",
+                "#cx-stats-modal .b{flex:1;display:flex;min-height:0;background:var(--cx-panel)}",
                 "#cx-stats-modal .nav{width:184px;border-right:1px solid var(--cx-line-soft);background:var(--cx-panel-2);padding:10px}",
                 "#cx-stats-modal .ni{position:relative;padding:9px 12px;border-radius:var(--cx-r-sm);color:var(--cx-mut);cursor:pointer;font-size:13px;font-weight:600;margin-bottom:4px;border:1px solid transparent;transition:.18s}",
                 "#cx-stats-modal .ni:hover{background:var(--cx-brand-tint);color:var(--cx-ink);transform:translateX(2px)}",
                 "#cx-stats-modal .ni.on{background:var(--cx-brand-tint);border-color:var(--cx-brand-line);color:var(--cx-brand-t)}",
                 "#cx-stats-modal .ni.on::before{content:'';position:absolute;left:-1px;top:22%;bottom:22%;width:3px;background:var(--cx-brand);border-radius:2px}",
-                "#cx-stats-modal .main{flex:1;min-width:0;min-height:0;overflow:auto;padding:16px}",
+                "#cx-stats-modal .main{flex:1;min-width:0;min-height:0;overflow:auto;padding:16px;background:var(--cx-panel)}",
                 "#cx-stats-modal .main::-webkit-scrollbar{width:8px}",
                 "#cx-stats-modal .main::-webkit-scrollbar-thumb{background:rgba(203,203,203,.28);border-radius:4px}",
-                "#cx-stats-modal .tab{display:none}",
+                "#cx-stats-modal .tab{display:none;background:var(--cx-panel)}",
                 "#cx-stats-modal .tab.on{display:block}",
                 "#cx-stats-modal .gr{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:14px}",
                 "#cx-stats-modal .cd{background:var(--cx-panel-deep);border:1px solid var(--cx-line);border-radius:var(--cx-r);padding:12px}",
@@ -661,6 +720,10 @@
                 "#cx-stats-modal .ms-row select{flex:1;min-width:0;padding:7px 28px 7px 10px;font-size:13px;background:var(--cx-panel-deep);color:var(--cx-ink);border:1px solid var(--cx-line);border-radius:var(--cx-r-sm);outline:none;cursor:pointer;transition:border-color .2s;-webkit-appearance:none;appearance:none;background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%238b949e' d='M6 8L1 3h10z'/%3E%3C/svg%3E\");background-repeat:no-repeat;background-position:right 9px center}",
                 "#cx-stats-modal .ms-row select:focus{border-color:var(--cx-brand);box-shadow:0 0 0 3px var(--cx-brand-tint)}",
                 "#cx-stats-modal .ms-row optgroup{background:var(--cx-panel-2);color:var(--cx-brand-t);font-weight:700;font-style:normal}",
+                "#cx-stats-modal .qi{position:relative;padding-right:28px}",
+                "#cx-stats-modal .qi-del{position:absolute;right:0;top:50%;transform:translateY(-50%);width:22px;height:22px;line-height:20px;text-align:center;border:1px solid var(--cx-line);background:var(--cx-panel-deep);color:var(--cx-mut);border-radius:var(--cx-r-xs);cursor:pointer;font-size:15px;padding:0;transition:.15s}",
+                "#cx-stats-modal .qi-del:hover{color:#fff;background:var(--cx-pop);border-color:var(--cx-pop)}",
+                "#cx-stats-modal .bt.capturing{border-color:var(--cx-brand);color:var(--cx-brand-t);background:var(--cx-brand-tint)}",
                 "#cx-stats-modal .ms-row option{background:var(--cx-panel-deep);color:var(--cx-ink)}"
             ].join("");
             document.head.appendChild(st);
@@ -674,7 +737,7 @@
                 var q = savedQs[qi];
                 var courseTag = q.course ? ' <span style="color:var(--cx-brand-t)">' + escHtml(q.course) + '</span>' : '';
                 var assignTag = q.assignment ? ' <span style="color:var(--cx-mut)">› ' + escHtml(q.assignment) + '</span>' : '';
-                questionRows += '<div class="qi"><div>[' + (qi + 1) + '] [' + escHtml(q.type || "") + '] '
+                questionRows += '<div class="qi"><button class="qi-del" data-idx="' + qi + '" title="删除该题">×</button><div>[' + (qi + 1) + '] [' + escHtml(q.type || "") + '] '
                     + escHtml((q.question || "").substring(0, 100)) + '</div>'
                     + '<div class="qm">' + escHtml(q.time || "") + courseTag + assignTag
                     + ' · ' + escHtml(q.model || "")
@@ -738,7 +801,7 @@
             + '<button class="bt red" id="cx-clear-qs"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>清空</button>'
             + '</div>'
             + '<textarea class="ta" id="cx-exp-box" placeholder="先点上方格式生成内容，再点「保存文件」下载或「复制」到剪贴板"></textarea>'
-            + '<div style="margin-top:10px">' + questionRows + '</div>'
+            + '<div style="margin-top:10px" id="cx-qs-list">' + questionRows + '</div>'
             + '</div></div>'
             + '</div>'
             + '<div class="tab" id="cx-tab-models">'
@@ -760,6 +823,10 @@
             + '<div class="srr"><div><div class="lab">最大 Token <span class="rec" data-tip="建议 2048；简答题等长答案可提高到 4096">ⓘ</span></div><div class="d">AI 单次回答的最大长度，设太小答案会被截断</div></div><div class="ctl"><input type="number" id="cx-s-maxtokens" min="256" max="8192" step="128" value="' + MAX_TOKENS + '"></div></div>'
             + '<div class="srr"><div><div class="lab">温度 Temperature <span class="rec" data-tip="建议 0.3：数值越低回答越稳定确定，越高越发散有创意">ⓘ</span></div><div class="d">控制回答的随机性，答题建议用低值</div></div><div class="ctl"><input type="number" id="cx-s-temp" min="0" max="2" step="0.1" value="' + TEMP + '"></div></div>'
             + '<div class="srr"><div><div class="lab">批量逐题填写 <span class="rec" data-tip="整卷批量模式下，即使模型一次性返回全部答案，也按「答题间隔」逐题填入，模拟人工、避免瞬间填完。建议保持开启，非必要不要关闭。">ⓘ</span></div><div class="d">仅在「整卷批量」模式生效</div></div><div class="ctl"><label class="sw"><input type="checkbox" id="cx-s-batchstagger" ' + (BATCH_STAGGER ? "checked" : "") + ' /><span class="sl"></span></label></div></div>'
+            + '<div class="srr"><div><div class="lab">多选逐个勾选 <span class="rec" data-tip="开启后，多选题不再瞬间选中全部正确项，而是每个选项之间间隔 150ms 逐个点击，更接近人工操作。建议保持开启。">ⓘ</span></div><div class="d">多选题每个正确选项间隔 150ms 逐个点选</div></div><div class="ctl"><label class="sw"><input type="checkbox" id="cx-s-multistagger" ' + (MULTI_STAGGER ? "checked" : "") + ' /><span class="sl"></span></label></div></div>'
+            + '<div class="srr"><div><div class="lab">随机延迟上限 <span class="rec" data-tip="每答一题，在固定「答题间隔」之外再随机额外延长 1~该值 毫秒，模拟人工节奏、降低被风控概率。填 0 关闭。">ⓘ</span></div><div class="d">实际间隔 = 答题间隔 + 随机(1~该值)ms</div></div><div class="ctl"><input type="number" id="cx-s-randdelay" min="0" max="5000" step="50" value="' + RANDOM_DELAY + '"></div></div>'
+            + '<div class="srr"><div><div class="lab">热键开始 <span class="rec" data-tip="开启后，按下右侧绑定的组合键即可开始答题（答题中再按则停止）。默认 Ctrl+F10。">ⓘ</span></div><div class="d">用键盘快捷键触发开始 / 停止</div></div><div class="ctl"><label class="sw"><input type="checkbox" id="cx-s-hotkey" ' + (HOTKEY_ENABLED ? "checked" : "") + ' /><span class="sl"></span></label></div></div>'
+            + '<div class="srr"><div><div class="lab">热键绑定</div><div class="d">点击按钮后按下想要的组合键</div></div><div class="ctl"><button class="bt" id="cx-hotkey-btn" style="min-width:120px;justify-content:center">' + escHtml(HOTKEY) + '</button></div></div>'
             + '<div class="srr"><div><div class="lab">答题模式 <span class="rec" data-tip="逐题独立=每题新会话；累积会话=整卷共用一条对话，缓存命中高、风格统一；整卷批量=一次请求答完整卷。后两者锁定单一模型">ⓘ</span></div><div class="d">影响缓存命中率与跨题风格一致性</div></div><div class="ctl"><select id="cx-s-mode"><option value="independent"' + (SESSION_MODE === "independent" ? " selected" : "") + '>逐题独立</option><option value="session"' + (SESSION_MODE === "session" ? " selected" : "") + '>累积会话</option><option value="batch"' + (SESSION_MODE === "batch" ? " selected" : "") + '>整卷批量</option></select></div></div>'
             + '<div class="srr"><div><div class="lab">当前课程 <span class="rec" data-tip="留空则自动从页面标题识别课程名">ⓘ</span></div><div class="d">答题记录归到哪门课，可手动指定</div></div><div class="ctl"><input type="text" id="cx-s-course" value="' + (GM_getValue("cx_last_course", "") || "").replace(/"/g,"&quot;") + '" placeholder="自动检测" style="min-width:160px" /></div></div>'
             + '<div class="srr"><div><div class="lab">恢复默认参数</div><div class="d">把间隔 / 最大 Token / 温度 改回初始值</div></div><div class="ctl"><button class="bt" id="cx-reset-defaults">恢复默认参数</button></div></div>'
@@ -1052,6 +1119,24 @@
             };
         }
 
+        /* 删除单条题目记录 */
+        var qsList = modal.querySelector("#cx-qs-list");
+        if (qsList) qsList.addEventListener("click", function(e) {
+            var btn = e.target.closest && e.target.closest(".qi-del");
+            if (!btn) return;
+            var idx = parseInt(btn.getAttribute("data-idx"), 10);
+            var list = GM_getValue("saved_questions", []);
+            if (isNaN(idx) || idx < 0 || idx >= list.length) return;
+            var removed = list[idx];
+            if (!confirm("删除这题？\n\n" + String(removed.question || "").substring(0, 60))) return;
+            list.splice(idx, 1);
+            GM_setValue("saved_questions", list);
+            log("已删除 1 条题目记录");
+            modal.remove();
+            openStatsPage();
+            switchTab("questions");
+        });
+
         /* API Keys 保存 & 测试 */
         var saveKeysBtn = modal.querySelector("#cx-save-keys");
         if (saveKeysBtn) saveKeysBtn.onclick = function() {
@@ -1134,6 +1219,48 @@
             GM_setValue("cx_batch_stagger", BATCH_STAGGER);
             log(BATCH_STAGGER ? "批量已设为按间隔逐题填写" : "批量已设为一次性填写（不建议关闭）");
         });
+
+        var msInput = modal.querySelector("#cx-s-multistagger");
+        if (msInput) msInput.addEventListener("change", function() {
+            MULTI_STAGGER = this.checked;
+            GM_setValue("cx_multi_stagger", MULTI_STAGGER);
+            log(MULTI_STAGGER ? "多选已设为逐个勾选(150ms)" : "多选已设为瞬间全选");
+        });
+
+        var rdInput = modal.querySelector("#cx-s-randdelay");
+        if (rdInput) rdInput.addEventListener("change", function() {
+            var v = parseInt(this.value, 10);
+            if (isNaN(v) || v < 0) v = 0;
+            v = Math.min(5000, v);
+            RANDOM_DELAY = v;
+            GM_setValue("cx_random_delay", v);
+            log(v > 0 ? ("随机延迟上限已设为 " + v + "ms") : "随机延迟已关闭");
+        });
+
+        var hkToggle = modal.querySelector("#cx-s-hotkey");
+        if (hkToggle) hkToggle.addEventListener("change", function() {
+            HOTKEY_ENABLED = this.checked;
+            GM_setValue("cx_hotkey_enabled", HOTKEY_ENABLED);
+            log(HOTKEY_ENABLED ? ("热键已开启：" + HOTKEY) : "热键已关闭");
+        });
+        var hkBtn = modal.querySelector("#cx-hotkey-btn");
+        if (hkBtn) hkBtn.onclick = function() {
+            hkBtn.textContent = "按下新按键…"; hkBtn.classList.add("capturing");
+            window.__cxCapturingHotkey = true;
+            function onKey(e) {
+                e.preventDefault(); e.stopPropagation();
+                document.removeEventListener("keydown", capHandler, true);
+                window.__cxCapturingHotkey = false;
+                hkBtn.classList.remove("capturing");
+                var combo = eventToCombo(e);
+                if (!combo) { hkBtn.textContent = HOTKEY; return; }  // 只按了修饰键
+                HOTKEY = combo; GM_setValue("cx_hotkey", combo);
+                hkBtn.textContent = combo;
+                log("热键已绑定：" + combo + (HOTKEY_ENABLED ? "" : "（请在上方开启热键开关）"));
+            }
+            function capHandler(e) { onKey(e); }
+            document.addEventListener("keydown", capHandler, true);
+        };
 
         /* 答题模式 */
         var modeSel = modal.querySelector("#cx-s-mode");
@@ -1396,7 +1523,8 @@
             + "多选题 → 只输出字母逗号分隔 A,B,C\n"
             + "判断题 → 只输出 正确 或 错误\n"
             + "填空题 → 只输出答案文本\n"
-            + "简答题 → 只输出答案正文，不要附加说明";
+            + "简答题 → 只输出答案正文，不要附加说明\n"
+            + "若题目依赖你无法获知的信息（如未提供的视频/音频/图片内容，或‘本视频讲述了什么’这类无法从题干推断的情况），只输出 null，不要编造答案。";
     }
 
     function getSystemPrompt() {
@@ -1701,9 +1829,15 @@
             if (/错误|误|×/.test(a)) return "错误";
             return a;
         } else if (qType === "多选题") {
-            /* 多选：只取所有 ABCD 字母（忽略大小写） */
-            var ms = a.toUpperCase().match(/[A-D]/g);
-            if (ms) { return ms.join(","); }
+            /* 多选：优先取开头的连续字母答案（A、B,C…），避免把解释文字里的字母也抓进来；去重排序 */
+            var up = a.toUpperCase();
+            var lead = up.match(/^[A-D](?:[\s,，、;；.、\/]?\s*[A-D])*/);
+            var src = lead ? lead[0] : up;
+            var mm = src.match(/[A-D]/g);
+            if (mm) {
+                var uniq = mm.filter(function(v, i) { return mm.indexOf(v) === i; }).sort();
+                return uniq.join(",");
+            }
             log("cleanAnswer 多选题未匹配到字母，原始: " + a.substring(0, 50));
         } else if (qType === "填空题") {
             return a;
@@ -2001,8 +2135,9 @@
                 break;
             }
             case "多选题": {
-                var letters = a.toUpperCase().split(/[,，、\s]+/).filter(function(s) { return s; });
-                letters.forEach(function(letter) {
+                var _ls = a.toUpperCase().split(/[,，、\s]+/).filter(function(s) { return s; });
+                var letters = _ls.filter(function(v, i) { return _ls.indexOf(v) === i; });
+                function pickLetter(letter) {
                     /* 仿照单选题逻辑：按文本匹配选项容器 */
                     var options = el.querySelectorAll(".answerBg, .Cy_ulTop li, .Zy_ulTop li, .mark_letter li, .Zy_ulBottom li");
                     var matched = false;
@@ -2027,7 +2162,12 @@
                             }
                         });
                     }
-                });
+                }
+                if (MULTI_STAGGER && letters.length > 1) {
+                    letters.forEach(function(letter, i) { setTimeout(function() { pickLetter(letter); }, i * MULTI_CLICK_DELAY); });
+                } else {
+                    letters.forEach(pickLetter);
+                }
                 break;
             }
             case "判断题": {
@@ -2081,6 +2221,12 @@
         try {
             var result = await callAI(q);
             var answer = cleanAnswer(result.answer, q.question_type);
+            if (isNullAnswer(answer)) {
+                log("第" + (q.index + 1) + "题：AI 判定信息不足(null)，已跳过");
+                SKIPPED.push(q);
+                q.element.classList.remove("cx-highlight");
+                return false;
+            }
             log("答案: " + answer.substring(0, 100) + (answer.length > 100 ? "..." : ""));
             fillAnswer(q.element, answer, q.question_type);
             q.element.classList.remove("cx-highlight", "cx-done");
@@ -2093,6 +2239,20 @@
             q.element.classList.remove("cx-highlight");
             return false;
         }
+    }
+
+    /* 完成提示文本：含跳过统计 */
+    function notifyText() {
+        var t = "已完成 " + answeredCount + "/" + totalQuestions + " 题";
+        if (SKIPPED.length) t += "，跳过 " + SKIPPED.length + " 题(信息不足)";
+        return t;
+    }
+    function reportSkipped() {
+        if (!SKIPPED.length) return;
+        log("共跳过 " + SKIPPED.length + " 题（AI 判定信息不足，需人工作答）：");
+        SKIPPED.forEach(function(q) {
+            log("  · 第" + (q.index + 1) + "题 [" + q.question_type + "] " + String(q.question || "").substring(0, 40));
+        });
     }
 
     /* ===== 主流程 ===== */
@@ -2140,6 +2300,7 @@
         setStatus("答题中...", "ok");
         resetUsage();
         SESSION.messages = null; /* 每轮开始重置会话上下文 */
+        SKIPPED = [];
 
         /* 批量模式：整卷一次请求 */
         if (SESSION_MODE === "batch") {
@@ -2149,13 +2310,18 @@
                     if (!isRunning) break;
                     var bq = questions[bi];
                     var bans = cleanAnswer(batchRes.answers[bi] || "", bq.question_type);
+                    if (isNullAnswer(bans)) {
+                        log("第" + (bi + 1) + "题：AI 判定信息不足(null)，已跳过");
+                        SKIPPED.push(bq);
+                        continue;
+                    }
                     log("第" + (bi + 1) + "题答案: " + bans.substring(0, 80) + (bans.length > 80 ? "..." : ""));
                     fillAnswer(bq.element, bans, bq.question_type);
                     bq.element.classList.remove("cx-highlight", "cx-done");
                     saveAnsweredQuestion(bq, bans, batchRes.model);
                     answeredCount++;
                     updateProgress();
-                    if (BATCH_STAGGER && bi < questions.length - 1) await sleep(DELAY_MS);
+                    if (BATCH_STAGGER && bi < questions.length - 1) await sleep(answerDelay());
                 }
             } catch (e) {
                 log("批量答题失败: " + e.message);
@@ -2163,8 +2329,9 @@
             }
             if (isRunning) {
                 log("批量完成！");
+                reportSkipped();
                 setStatus("完成 ✓", "ok");
-                try { GM_notification({ title: "学习通答题完成", text: "已完成 " + answeredCount + "/" + totalQuestions + " 题", timeout: 5000 }); } catch(e) {}
+                try { GM_notification({ title: "学习通答题完成", text: notifyText(), timeout: 5000 }); } catch(e) {}
             }
             isRunning = false;
             if (panel) panel.classList.remove("running");
@@ -2177,13 +2344,14 @@
             if (!isRunning) break;
             document.querySelectorAll(".cx-highlight").forEach(function(e) { e.classList.remove("cx-highlight"); });
             await processOne(questions[i]);
-            if (i < questions.length - 1) await sleep(DELAY_MS);
+            if (i < questions.length - 1) await sleep(answerDelay());
         }
 
         if (isRunning) {
             log("全部完成！");
+            reportSkipped();
             setStatus("完成 ✓", "ok");
-            try { GM_notification({ title: "学习通答题完成", text: "已完成 " + answeredCount + "/" + totalQuestions + " 题", timeout: 5000 }); } catch(e) {}
+            try { GM_notification({ title: "学习通答题完成", text: notifyText(), timeout: 5000 }); } catch(e) {}
         }
         isRunning = false;
         if (panel) panel.classList.remove("running");
@@ -2234,6 +2402,14 @@
                 /* iframe 内容常异步加载，延迟再探测一次 */
                 setTimeout(function() { scan(true); }, 2000);
             }
+            /* 全局热键：开启后按绑定键 开始/停止 答题 */
+            document.addEventListener("keydown", function(e) {
+                if (!HOTKEY_ENABLED || window.__cxCapturingHotkey) return;
+                if (!comboMatches(e)) return;
+                e.preventDefault(); e.stopPropagation();
+                if (isRunning) { stopAnswering(); log("热键触发：停止"); }
+                else { log("热键触发：开始答题"); startAnswering(); }
+            }, true);
         } catch (e) {
             console.error("[学习通助手] 初始化失败:", e);
         }
